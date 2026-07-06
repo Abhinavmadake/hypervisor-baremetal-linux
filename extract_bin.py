@@ -22,13 +22,13 @@ for i in range(ncmds):
     if cmd == 0x19: # LC_SEGMENT_64
         segname = macho[offset+8:offset+24].rstrip(b'\0')
         vmaddr, vmsize, fileoff, filesize = struct.unpack('<QQQQ', macho[offset+24:offset+56])
-        if segname in [b'__TEXT', b'__DATA'] and vmsize > 0:
+        if segname in [b'__TEXT', b'__DATA', b''] and vmsize > 0:
             if vmaddr < min_vmaddr:
                 min_vmaddr = vmaddr
             segments.append((vmaddr, vmsize, fileoff, filesize))
             
-            # Find __text section inside __TEXT segment
-            if segname == b'__TEXT':
+            # Find __text section inside __TEXT segment or object file segment
+            if segname in [b'__TEXT', b'']:
                 nsects = struct.unpack('<I', macho[offset+64:offset+68])[0]
                 sect_off = offset + 72
                 for j in range(nsects):
