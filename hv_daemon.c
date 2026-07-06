@@ -354,10 +354,14 @@ void* vcpu_thread(void* arg) {
                 uint64_t x0_val = 0;
                 hv_vcpu_get_reg(vcpu, HV_REG_X0, &x0_val);
                 
+                dprintf(fd, "[VCPU-%d:%d] HVC Trap: x0=%llu\n", client_id, core_id, (unsigned long long)x0_val);
+                
                 pthread_mutex_lock(&stats_mutex);
                 active_clients[slot].exits_handled++;
                 snprintf(active_clients[slot].status, 63, "HVC Trap (x0: %llu)", (unsigned long long)x0_val);
                 pthread_mutex_unlock(&stats_mutex);
+                
+                uint64_t pc = 0; hv_vcpu_get_reg(vcpu, HV_REG_PC, &pc); hv_vcpu_set_reg(vcpu, HV_REG_PC, pc + 4);
                 
                 usleep(500000);
             } else if (ec == 0x01) { // WFI (Wait For Interrupt) Trap
