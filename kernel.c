@@ -6,7 +6,9 @@ __attribute__((section("__TEXT,__text"))) const char msg_prompt[] = "root@hv-gue
 __attribute__((section("__TEXT,__text"))) const char msg_help[] = "help";
 __attribute__((section("__TEXT,__text"))) const char msg_help_menu[] = "Available commands:\r\n  help      - Show this menu\r\n  meminfo   - Show physical memory layout\r\n  echo      - Print text (e.g., echo hello)\r\n  malloc    - Dynamically allocate memory\r\n  run A     - Start Task A in background\r\n  run B     - Start Task B in background\r\n  tasks     - List running tasks\r\n  kill <id> - Terminate a task\r\n  clear     - Clear screen\r\n  halt      - Shut down the Virtual Machine\r\n";
 __attribute__((section("__TEXT,__text"))) const char msg_meminfo[] = "meminfo";
-__attribute__((section("__TEXT,__text"))) const char msg_meminfo_out[] = "System Memory (Physical):\r\n  Base Address : 0x80000000\r\n  Heap Start   : 0x80010000\r\n  Heap Current : ";
+__attribute__((section("__TEXT,__text"))) const char msg_meminfo_out[] = "System Memory (Physical):\r\n  Base Address : ";
+__attribute__((section("__TEXT,__text"))) const char msg_heap_start[] = "\r\n  Heap Start   : ";
+__attribute__((section("__TEXT,__text"))) const char msg_heap_curr[] = "\r\n  Heap Current : ";
 __attribute__((section("__TEXT,__text"))) const char msg_heap_lim[] = "\r\n  Heap Limit   : ";
 __attribute__((section("__TEXT,__text"))) const char msg_malloc[] = "malloc";
 __attribute__((section("__TEXT,__text"))) const char msg_malloc_out[] = "Allocated 1024 bytes at: ";
@@ -171,7 +173,7 @@ void *memalign(unsigned long alignment, unsigned long size) {
     return ptr;
 }
 
-void init_mmu() {
+void init_mmu(unsigned long long phys_base) {
     // 1. Set MAIR_EL1 (Index 0: Normal, Index 1: Device-nGnRnE)
     unsigned long long mair = (0x00ULL << 8) | (0xFFULL << 0);
     __asm__ volatile("msr mair_el1, %0" : : "r"(mair));
@@ -194,7 +196,11 @@ void init_mmu() {
     
     // Identity map kernel memory (256MB)
     // AttrIndx=0 (Normal), AF=1, SH=3, Type=1 (Block)
-    l1_table[2] = 0x80000000ULL | (1ULL << 10) | (3ULL << 8) | 1ULL;
+    unsigned long long gb_index = phys_base >> 30;
+    l1_table[gb_index] = (gb_index << 30) | (1ULL << 10) | (3ULL << 8) | 1ULL;
+    if (gb_index < 511) {
+        l1_table[gb_index + 1] = ((gb_index + 1) << 30) | (1ULL << 10) | (3ULL << 8) | 1ULL;
+    }
     
     // Identity map UART (4GB - 5GB) -> physical 0x100000000
     // AttrIndx=0 (Normal), AF=1, SH=0, Type=1 (Block)
@@ -285,8 +291,6 @@ void sleep_ticks(unsigned long long ticks) {
     task_sleep_ticks[current_task] = ticks;
     // Yield to let other tasks run while we sleep
     while (task_sleep_ticks[current_task] > 0) {
-        volatile char *uart = (volatile char *)0x100000000ULL;
-        *uart = 'Y';
         yield();
     }
 }
@@ -327,17 +331,13 @@ void task_load_func() {
     int sleep_t = 10 - work_ticks;
     if (work_ticks <= 0) { work_ticks = 1; sleep_t = 20; }
     
-    uart_puts("WT="); uart_put_num(work_ticks); uart_puts("\r\n");
+    
     
     while(1) {
         unsigned long long start = system_ticks;
         unsigned long long last_tick = start;
         // Busy spin to consume CPU time slices
         while (system_ticks - start < work_ticks) {
-            if (system_ticks != last_tick) {
-                uart_puts("T="); uart_put_num(system_ticks); uart_puts(" ");
-                last_tick = system_ticks;
-            }
             volatile int x = 0;
             for (int i=0; i<1000; i++) x += i;
         }
@@ -382,7 +382,6 @@ unsigned long long schedule(unsigned long long current_sp) {
 
 
 void init_task(int task_id, void (*entry_point)(), int type) {
-    uart_puts("DEBUG: INIT_TASK CALLED\r\n");
     unsigned long long *sp = &task_stacks[task_id][1024];
     sp -= 34; // 34 slots for context (272 bytes)
     
@@ -401,16 +400,10 @@ extern void enable_interrupts();
 extern void jump_to_task(unsigned long long sp);
 void idle_task_func();
 
-int kmain_counter = 0;
+void kmain(unsigned long long core_id, unsigned long long ram_size, unsigned long long phys_base) {
+    init_heap(phys_base, ram_size);
+    init_mmu(phys_base);
 
-void kmain(unsigned long long core_id, unsigned long long ram_size) {
-    if (kmain_counter == 0) uart_puts("X\n");
-    else uart_puts("Y\n");
-    kmain_counter++;
-    init_heap(0x80000000, ram_size);
-    init_mmu();
-    uart_puts("N\n");
-    
     for (int i=0; i<MAX_TASKS; i++) {
         task_active[i] = 0;
         task_sleep_ticks[i] = 0;
@@ -439,6 +432,10 @@ void kmain(unsigned long long core_id, unsigned long long ram_size) {
         } 
         else if (strcmp(cmd, msg_meminfo) == 0) {
             uart_puts(msg_meminfo_out);
+            uart_puthex(phys_base);
+            uart_puts(msg_heap_start);
+            uart_puthex(heap_start);
+            uart_puts(msg_heap_curr);
             uart_puthex(heap_current);
             uart_puts(msg_heap_lim);
             uart_puthex(heap_end);
@@ -465,18 +462,17 @@ void kmain(unsigned long long core_id, unsigned long long ram_size) {
         }
         else if (strcmp(cmd, msg_mmu) == 0) {
             uart_puts(msg_mmu_out);
-            init_mmu();
+            init_mmu(phys_base);
         }
         else if (strcmp(cmd, msg_clear) == 0) {
             uart_puts(msg_clear_cmd);
         }
         else if (strcmp(cmd, msg_tasks) == 0) {
-            uart_puts("DEBUG: TASKS CALLED\r\n");
             unsigned long long nt = num_tasks;
             asm volatile ("mov x0, %0\n\thvc #5" : : "r"(nt) : "x0");
             uart_puts("Active Tasks:\r\n");
             for (int i = 1; i < MAX_TASKS; i++) {
-                if (task_active[i]) {
+                if (task_active[i] && task_types[i] != 4) {
                     uart_puts(msg_task_entry1);
                     uart_put_num(i);
                     uart_puts(msg_task_entry2);
@@ -510,7 +506,6 @@ void kmain(unsigned long long core_id, unsigned long long ram_size) {
             }
         }
         else if (strncmp(cmd, msg_kill, 5) == 0) {
-            uart_puts("DEBUG: KILL CALLED\r\n");
             int target = atoi(&cmd[5]);
             if (target > 0 && target < MAX_TASKS && task_active[target]) {
                 task_active[target] = 0;

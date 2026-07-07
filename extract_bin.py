@@ -53,9 +53,10 @@ for vmaddr, vmsize, fileoff, filesize in segments:
 if text_vmaddr is not None:
     # Overwrite the first 4 bytes with a branch instruction to __text
     entry_offset = text_vmaddr - min_vmaddr
-    imm26 = entry_offset // 4
-    b_instr = 0x14000000 | (imm26 & 0x03FFFFFF)
-    struct.pack_into('<I', raw_bin, 0, b_instr)
+    if entry_offset > 0:
+        imm26 = entry_offset // 4
+        b_instr = 0x14000000 | (imm26 & 0x03FFFFFF)
+        struct.pack_into('<I', raw_bin, 0, b_instr)
 
 with open(out_file, 'wb') as f:
     f.write(raw_bin)
