@@ -8,14 +8,12 @@ _start:
     // x0 = Core ID
     // x3 = Total Provisioned RAM (in bytes)
     mov x1, x3
+    adr x2, _start
     
     // Switch to EL1h (use SP_EL1) so we take interrupts using the SPx vector
     msr SPSel, #1
     
-    // FORCE SP to 0x90000000
-    mov x9, #0x9000
-    lsl x9, x9, #16
-    mov sp, x9
+    // Trust the SP_EL1 injected by hv_daemon
     
     // Set up VBAR_EL1 to point to our vector table
     adr x2, vector_table
@@ -127,18 +125,7 @@ _asm_handle_sync:
     mrs x1, SPSR_EL1
     stp x0, x1, [sp, #240]
 
-    // Check if it's an SVC (syscall)
-    mrs x0, ESR_EL1
-    lsr x0, x0, #26
-    cmp x0, #0x15
-    b.ne .not_svc
 
-    // For SVC, increment saved ELR by 4
-    ldr x0, [sp, #240]
-    add x0, x0, #4
-    str x0, [sp, #240]
-
-.not_svc:
     mov x0, sp
     bl _handle_sync
     mov sp, x0

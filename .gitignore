@@ -9,3 +9,5 @@ hv_test
 print_size
 time_test
 attic/
+linux/
+.DS_Store
