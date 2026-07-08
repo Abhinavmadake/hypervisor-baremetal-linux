@@ -54,6 +54,20 @@ Known unfixed bugs and design limitations live in [KNOWN_BUGS.md](KNOWN_BUGS.md)
 - `README.md` documents Linux boot, the virtual platform, and requirements.
 
 ### Fixed
+- **Use-after-free of `req->cores[]` (BUG-003, 2026-07-08).** A Linux vCPU thread
+  freed its `vcpu_thread_arg_t` without clearing `req->cores[core_id]`, while
+  `stop_vm()`, the RX-arrival kick, the vtimer watchdog and `psci_cpu_on()` all
+  walk that array. A vCPU now unpublishes itself under `vm_mu` *before*
+  `hv_vcpu_destroy()`, which closes a second window where a reader could pass a
+  destroyed `hv_vcpu_t` to `hv_vcpus_exit()`.
+  Core 0's redistributor-contiguity loop was the site that actually crashed: it
+  walked `req->cores[i]` **unlocked and unguarded** while a secondary could tear
+  itself down. It now snapshots each vCPU handle and MPIDR affinity under
+  `vm_mu`, and refuses the boot ("Core lost") if a core vanished mid-load.
+  Trigger: hang up the client (Ctrl-]) while core 0 is inside `linux_load_guest`
+  — `linux_rx_thread` calls `stop_vm()`, a parked secondary wakes, exits, frees.
+  Verified with AddressSanitizer, using a 400 ms probe inserted into a scratch
+  copy to widen the window: `heap-use-after-free` 5/5 runs before, 0/5 after.
 - `get_linux.sh` produced a non-bootable kernel: Alpine's `vmlinuz-virt` is an
   EFI-zboot PE wrapper, not a raw `Image`. Now unwrapped (zboot/gzip/raw).
 - 4-core Linux SMP failed with "Non-contiguous GIC redistributors": vCPU

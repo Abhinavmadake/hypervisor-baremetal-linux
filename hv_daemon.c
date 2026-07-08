@@ -550,6 +550,25 @@ void* linux_vcpu_thread(void* arg) {
             goto teardown;
         }
 
+        // Snapshot the topology under vm_mu rather than walking req->cores[]
+        // directly: a secondary that saw vm_stop (a client hangup during load,
+        // say) unpublishes itself and exits, and the entry goes away with it.
+        hv_vcpu_t core_vcpu[MAX_CORES];
+        uint64_t core_aff[MAX_CORES];
+        int topology_ok = 1;
+        pthread_mutex_lock(&req->vm_mu);
+        for (int i = 0; i < req->num_cores; i++) {
+            if (!req->cores[i]) { topology_ok = 0; break; }
+            core_vcpu[i] = req->cores[i]->vcpu;
+            core_aff[i] = req->cores[i]->mpidr_aff;
+        }
+        pthread_mutex_unlock(&req->vm_mu);
+        if (!topology_ok) {
+            update_status(slot, "Core lost");
+            stop_vm(req);
+            goto teardown;
+        }
+
         // Redistributors of consecutively created vcpus are consecutive
         // frames; verify and describe them as one region in the DTB.
         linux_dtb_params_t p;
@@ -558,7 +577,7 @@ void* linux_vcpu_thread(void* arg) {
         hv_gic_get_redistributor_base(vcpu, &rbase0);
         for (int i = 0; i < req->num_cores; i++) {
             uint64_t rb = 0;
-            hv_gic_get_redistributor_base(req->cores[i]->vcpu, &rb);
+            hv_gic_get_redistributor_base(core_vcpu[i], &rb);
             if (rb != rbase0 + (uint64_t)i * gicr_stride_g) {
                 dprintf(fd, "[VM-%d] Non-contiguous GIC redistributors "
                         "(boot the Linux VM on a freshly started daemon).\r\n", client_id);
@@ -566,7 +585,7 @@ void* linux_vcpu_thread(void* arg) {
                 stop_vm(req);
                 goto teardown;
             }
-            p.cpu_aff[i] = (uint32_t)req->cores[i]->mpidr_aff;
+            p.cpu_aff[i] = (uint32_t)core_aff[i];
         }
 
         p.ram_base = req->phys_base;
@@ -719,6 +738,12 @@ void* linux_vcpu_thread(void* arg) {
 
 teardown:
     if (slot >= 0) update_status(slot, "Terminated");
+    // Unpublish before destroying the vcpu. stop_vm(), the RX-arrival kick, the
+    // vtimer watchdog and psci_cpu_on() all walk req->cores[] under vm_mu; a
+    // stale entry would hand them a destroyed hv_vcpu_t, then freed memory.
+    pthread_mutex_lock(&req->vm_mu);
+    req->cores[core_id] = NULL;
+    pthread_mutex_unlock(&req->vm_mu);
     hv_vcpu_destroy(vcpu);
     goto cleanup;
 

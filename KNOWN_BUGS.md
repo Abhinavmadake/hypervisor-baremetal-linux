@@ -9,8 +9,9 @@ that were investigated and disproven. Fixes land in
 - **Status**: Open (unfixed) · By-design · Not-a-bug.
 
 Each entry: where it lives, how to reproduce, what actually happens, and — for
-open bugs — a fix direction. Nothing here is patched; this file is a record, not
-a to-do list.
+open bugs — a fix direction. Fixes move to [CHANGELOG.md](CHANGELOG.md) and the
+entry here shrinks to a pointer. Otherwise this file is a record, not a to-do
+list.
 
 - BUG-001 and BUG-002 were found by the test harness (`tests/run_tests.sh`
   phase 7), which reports and does not fix.
@@ -57,23 +58,12 @@ sets out to demonstrate, so they're recorded rather than chased.
   allocation for a giant request. The subsequent `hv_vm_map` then exposes a
   guest RAM window far larger than the backing buffer. Check the multiply too.
 
-### BUG-003 — `req->cores[]` can be read after the entry is freed
-- **Severity:** Medium (memory-safety, but needs a race window) · **Status:** Open
-- **Where:** `hv_daemon.c`, `linux_vcpu_thread()`. `free(varg)` (~line 729) does
-  not clear `req->cores[core_id]`, and is not done under `req->vm_mu`.
-- **Repro:** boot a Linux guest and get one vCPU to exit early — a fatal guest
-  exception, or `SYSTEM_OFF` arriving on one core — while `linux_rx_thread` is
-  inside its 100 ms watchdog tick. Racy, so not reliably reproducible.
-- **What happens:** `stop_vm()` (~line 291), the RX-arrival kick (~line 419),
-  the vtimer watchdog (~line 432) and `psci_cpu_on()` (~line 308) each walk
-  `req->cores[i]` under `vm_mu` and read `->vcpu`, `->parked` or
-  `->vtimer_masked`. After the free, those reads are of freed memory, and
-  `hv_vcpus_exit(&req->cores[i]->vcpu, 1)` would pass a stale vCPU handle to
-  Hypervisor.framework. Of everything in this file this is the one most likely
-  to bite in practice, since normal shutdown races normal console input.
-- **Fix direction:** take `req->vm_mu`, set `req->cores[core_id] = NULL`, drop
-  the lock, then `free(varg)`. All four readers already null-check, so nothing
-  else has to change.
+### BUG-003 — `req->cores[]` read after the entry is freed
+- **Status:** **Fixed** 2026-07-08. See the CHANGELOG. Reproduced under ASan as
+  a `heap-use-after-free` in the redistributor-contiguity loop; the fix
+  unpublishes a vCPU under `vm_mu` before destroying it, and has core 0 snapshot
+  the topology instead of walking `req->cores[]` unlocked. Kept here as a
+  numbering placeholder so BUG-004…008 don't shift.
 
 ### BUG-004 — Dashboard slots are claimed but never released
 - **Severity:** Low · **Status:** Open
