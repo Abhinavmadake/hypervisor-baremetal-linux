@@ -9,8 +9,14 @@ that were investigated and disproven. Fixes land in
 - **Status**: Open (unfixed) · By-design · Not-a-bug.
 
 Each entry: where it lives, how to reproduce, what actually happens, and — for
-open bugs — a fix direction. The two open bugs below were found by the test
-harness and are **deliberately left unfixed** (reported, not patched).
+open bugs — a fix direction. Everything below is **deliberately left unfixed**
+(reported, not patched).
+
+- BUG-001 and BUG-002 were found by the test harness (`tests/run_tests.sh`
+  phase 7).
+- BUG-003 through BUG-008, and the minor/latent list, were found by a full
+  source review on 2026-07-08. Where a claim is checkable against the built
+  artifacts, the entry says how it was checked.
 
 ---
 
@@ -41,6 +47,170 @@ harness and are **deliberately left unfixed** (reported, not patched).
   `KERN_INVALID_ADDRESS at 0x0`.
 - **Fix direction:** check the `posix_memalign` return and reject with a
   message; optionally clamp `ram_mb` to a sane maximum.
+- **Second, distinct path in the same lines:** `vm_mem_size_bytes = ram_mb *
+  1024 * 1024` overflows `uint64_t` for `ram_mb >= 2^44`, producing a *small*
+  allocation for a giant request. The subsequent `hv_vm_map` then exposes a
+  guest RAM window far larger than the backing buffer. Check the multiply too.
+
+### BUG-003 — Use-after-free of `vcpu_thread_arg_t` via `req->cores[]`
+- **Severity:** High (memory-safety; needs a race window) · **Status:** Open
+- **Where:** `hv_daemon.c`, `linux_vcpu_thread()` — `free(varg)` (~line 729)
+  never clears `req->cores[core_id]`, and is not done under `req->vm_mu`.
+- **Repro:** boot a Linux guest, make one vCPU exit early (a fatal guest
+  exception, or `stop_vm` from `SYSTEM_OFF` on one core) while
+  `linux_rx_thread` is inside its 100 ms watchdog tick. Racy; not
+  deterministic.
+- **What happens:** `stop_vm()` (~line 291), the RX-arrival kick (~line 419),
+  the vtimer watchdog (~line 432) and `psci_cpu_on()` (~line 308) all walk
+  `req->cores[i]` under `vm_mu` and dereference `->vcpu`, `->parked` and
+  `->vtimer_masked`. After the free those reads are of freed memory, and
+  `hv_vcpus_exit(&req->cores[i]->vcpu, 1)` hands a freed vCPU handle to
+  Hypervisor.framework. This is the most serious concurrency issue in the file.
+- **Fix direction:** take `req->vm_mu`, set `req->cores[core_id] = NULL`, drop
+  the lock, then `free(varg)`. All four readers already null-check `c`.
+
+### BUG-004 — Dashboard slots are never released; daemon wedges after 64 vCPUs
+- **Severity:** Medium · **Status:** Open
+- **Where:** `hv_daemon.c`, `active_clients[]`. `.active` is assigned `1` at
+  ~lines 486 and 758 and is **never assigned `0` anywhere in the file**. The
+  only reset is the one-shot `memset` at startup (~line 1037).
+- **Repro:** boot and tear down VMs until 64 vCPU threads have existed in total
+  (e.g. 64 sequential 1-core VMs, or 8 × 8-core), then boot one more.
+- **What happens:** the slot-claim scan finds no `!active` entry, `slot == -1`,
+  and the daemon answers `Server full.` — permanently, until restarted. Rows
+  for terminated vCPUs also keep rendering forever, because the display loop
+  tests only `.active` and teardown merely sets `status = "Terminated"`.
+- **Fix direction:** clear `.active` at teardown under `stats_mutex`, alongside
+  the existing `update_status(slot, "Terminated")`.
+
+### BUG-005 — `kmain()` receives `phys_base + 0x1000`
+- **Severity:** Low · **Status:** Open
+- **Where:** `boot.s`. Line 11 computes `adr x2, _start`; line 19 overwrites
+  `x2` with `adr x2, vector_table` before `bl _kmain` on line 22. The daemon
+  does not pass the base in a register (it passes `x0=core_id`, `x1=arg0`,
+  `x2=arg1`, `x3=ram_size`), so `boot.s` is the only source of it.
+- **Repro:** `otool -tvV kernel.macho | head -12`:
+  ```
+  0000000100000804  adr  x2, #-4      ; _start       = 0x100000800
+  000000010000080c  adr  x2, #2036    ; vector_table = 0x100001000
+  0000000100000814  bl   _kmain       ; x2 = base + 0x1000
+  ```
+  Or boot any flat VM and read `meminfo`: the reported base is 4 KB high.
+- **What happens:** `kmain(core_id, ram_size, phys_base)` gets the vector-table
+  address. Every consumer inherits the 4 KB skew: `meminfo`'s "Base Address",
+  `heap_start`, `heap_end`. The shell's 64 KB stack reservation is silently
+  eaten down to 60 KB and `heap_end` sits 4 KB past its intended limit. Nothing
+  currently breaks — `init_mmu`'s `gb_index = phys_base >> 30` washes the skew
+  out, and the 256 KB `heap_start` offset absorbs the rest.
+- **Fix direction:** note the trap first. Simply preserving `adr x2, _start`
+  yields `phys_base + 0x800`, *also wrong*: `_start` lives at flat offset
+  `0x800`, behind the Mach-O header that `extract_bin.py` branches over. Either
+  derive the base as `&_start - 0x800`, or (better) have `hv_daemon.c` pass
+  `phys_base` in a spare register and delete the `adr` entirely.
+- See the amended NR-001 below: this skew is the number that entry cites as
+  evidence of correctness.
+
+### BUG-006 — The guest kernel only builds and runs at `-O0`
+- **Severity:** Medium · **Status:** Open
+- **Where:** `kernel.c` + `Makefile:17` (which passes no `-O` flag).
+- **Repro:** add `-O2` to the `kernel.o` compile line and `make`.
+- **What happens:** two independent breakages, both currently masked.
+  1. `sleep_ticks()` (~line 293) spins on `task_sleep_ticks[current_task]`
+     waiting for the IRQ handler to decrement it. Neither `task_sleep_ticks[]`
+     nor `current_task` is `volatile`, and `yield()` (~line 230) is
+     `__asm__ volatile("svc #0")` with **no `"memory"` clobber**. Nothing stops
+     the compiler hoisting the load out of the loop; the shell then hangs.
+     (Verified at `-O0`: clang re-loads both from memory each iteration.)
+  2. `-ffreestanding` does **not** imply `-fno-builtin`. At `-O2` clang
+     idiom-recognises the zeroing loops in `init_mmu()` (~line 195) and
+     `init_task()` (~line 388) into calls to `memset`, which this kernel never
+     defines → link failure.
+- **Fix direction:** mark `task_sleep_ticks[]` and `current_task` `volatile`,
+  add `: : : "memory"` to `yield()`, and pass `-fno-builtin` (or define
+  `memset`).
+
+### BUG-007 — Flat-guest multicore shares all kernel state unsynchronized
+- **Severity:** Medium · **Status:** Open
+- **Where:** `kernel.c`, `kmain()`. The daemon happily creates up to
+  `MAX_CORES` (8) vCPUs for a flat guest and passes `core_id` in `x0`, but
+  `kmain` **ignores `core_id` entirely**.
+- **Repro:** `./hv_client client_ckernel.bin 0 0 4 128`
+- **What happens:** every core runs `init_heap()`, races in `init_mmu()` to bump
+  `heap_current` for its own L1 table, prints the welcome banner, spawns its own
+  idle task (`num_tasks++`, unsynchronized), and enters the same shell loop
+  reading the same socket. `task_*[]`, `heap_*`, `num_tasks` and `current_task`
+  are shared globals with no locks, no atomics and no barriers. Flat guests are
+  single-core in practice.
+- **Also:** `hv_daemon.c:816` gives core *N* a stack at `top - N*64KB` and
+  nothing checks that `num_cores * 64KB` fits in `ram_mb`. With `ram_mb = 1` and
+  8 cores, core 7's stack starts *below* `phys_base`.
+- **Fix direction:** gate everything but the scheduler on `core_id == 0`, or
+  reject `num_cores > 1` for `BOOT_MODE_FLAT` until the kernel is SMP-safe.
+
+### BUG-008 — CLI `arg1`/`arg2` are unreachable, and documented wrong
+- **Severity:** Low · **Status:** Open
+- **Where:** `hv_daemon.c:807-808` writes them to `x1` and `x2` — but `README.md`
+  documents them as landing in `x0` and `x1`. Moot either way: `boot.s:10`
+  (`mov x1, x3`) destroys `arg0` and `boot.s:11` (`adr x2, _start`) destroys
+  `arg1`, both before `bl _kmain`.
+- **Repro:** `./hv_client client_ckernel.bin 111 222 1 64` — the guest cannot
+  observe either value.
+- **Fix direction:** pick one. Either pass them somewhere `boot.s` preserves and
+  fix the README's register names, or drop the two CLI arguments.
+
+---
+
+## Minor and latent issues
+
+Real but currently unreachable, cosmetic, or working-by-accident. Recorded so
+they aren't rediscovered. All Open.
+
+- **Flat WFI would spin forever.** `hv_daemon.c:913` handles `ec == 0x01` as a
+  no-op and never calls `advance_pc`. A flat guest executing a real `WFI` would
+  re-execute it forever, pinning a host core. Safe only because `kernel.c:565`
+  uses `hvc #99` instead.
+- **Legacy MMIO lacks the `srt != 31` guard** that the Linux path has
+  (`hv_daemon.c:923, 944` vs `:690, 694`). Register 31 encodes `xzr`, and
+  `HV_REG_X0 + 31 == HV_REG_PC`. A `str wzr, [uart]` would print the PC; a load
+  into `wzr` would **overwrite PC with the received byte**. Unreachable from the
+  current `kernel.c`, which never emits the `xzr` form.
+- **The guest maps its UART as Normal write-back cacheable memory, not Device.**
+  `kernel.c:207` sets `AttrIndx = 0`, selecting `MAIR` Attr0 = `0xFF`. Attr1 *is*
+  defined as Device-nGnRnE (`kernel.c:178`) and never used. Works only because
+  guest-physical `0x100000000` has no stage-2 mapping, so every access faults out
+  before a cache line can fill. C-level `volatile` does not compensate for a wrong
+  `AttrIndx`.
+- **`tasks` corrupts the dashboard's memory figure.** `kernel.c:470-472` issues
+  `hvc #5` with `x0 = num_tasks`, but `hvc #5` is *report RAM usage*
+  (`hv_daemon.c:888`). Typing `tasks` makes the dashboard show the guest's heap
+  as `num_tasks` **bytes**. Copy-paste from `report_ram_usage()`.
+- **`hvc #3` is issued twice per timer tick** — once in `boot.s:183`, again in
+  `kernel.c:251`. Idempotent, but a redundant VM exit on every tick.
+- **Non-SVC synchronous faults loop instead of halting.** `handle_sync()`
+  (`kernel.c:237-247`) reports any non-`0x15` ESR via `hvc #42`, then falls
+  through to `schedule()` and `eret`s back to the *faulting* instruction. A real
+  data abort produces an endless `[GUEST DEBUG] ESR=0x...` stream, not a crash.
+  Also, `(esr >> 26)` is not masked with `0x3f`.
+- **`busy_time_ns` is written but never read.** `hv_daemon.c` brackets every
+  `hv_vcpu_run` with two `clock_gettime` calls to accumulate it; the monitor
+  thread zeroes it and derives CPU% purely as `100% - idle%`. A flat guest that
+  never issues `hvc #99` therefore pegs at 100%.
+- **`uart_spi` hardcodes the SPI base.** `hv_daemon.c:583` computes
+  `req->uart_intid - 32` while `:1136` derives `uart_intid` from the *queried*
+  `gic_spi_base`. They agree only while that query returns 32.
+- **`SYSTEM_RESET` does not reset.** `hv_daemon.c:350-354` treats it as
+  `SYSTEM_OFF`. The printed message is honest about it; the PSCI return code is
+  not.
+- **`fdt_prop_cells` silently drops `n > 32`** (`fdt.c:103`) — no error, no
+  truncation. Pinned by a unit test rather than fixed.
+- **`linker.ld` is dead.** `Makefile:18` never passes `-T`, and Apple's `ld64`
+  does not accept GNU linker scripts. Its ELF section names would match nothing
+  in a Mach-O link, and the real link base is `0x100000000`, not the
+  `0x80000000` the file claims. The kernel runs correctly anyway because it is
+  position-independent by construction (`nreloc == 0` in every section).
+- **`extract_bin.py` does not accept `__DATA_CONST`.** Not emitted by the
+  current `-static` link, but a latent trap if the guest ever gains a `const`
+  pointer table.
 
 ---
 
@@ -66,15 +236,22 @@ harness and are **deliberately left unfixed** (reported, not patched).
 ## Investigated — not a bug
 
 ### NR-001 — "Second sequential flat VM corrupts the first"
-- **Status:** Not-a-bug (verified 2026-07-07)
+- **Status:** Not-a-bug (verified 2026-07-07; evidence corrected 2026-07-08)
 - Earlier notes claimed a second flat VM loaded at a higher physical base would
   write its heap into the first VM's region because the guest hardcodes base
-  `0x80000000`. **This is false in the current code.** `boot.s` computes the
-  base PC-relatively (`adr x2, _start`) and passes it to
-  `kmain(core_id, ram_size, phys_base)`.
-- **Evidence:** with VM1 at `0x80000000`, a second VM correctly reported
-  `Base Address : 0x84001000`, heap entirely in `0x84xxxxxx`, and zero data
-  aborts. Do not re-open without a fresh reproduction.
+  `0x80000000`. **This is false in the current code.** The base is computed
+  PC-relatively and passed to `kmain(core_id, ram_size, phys_base)`. A second VM
+  keeps its heap entirely within its own window, with zero data aborts. **The
+  conclusion stands — do not re-open without a fresh reproduction.**
+- **Correction to the evidence.** The original entry cited `Base Address :
+  0x84001000` for a VM whose real base is `0x84000000` as proof the computation
+  works. That trailing `0x1000` is not rounding or a heap offset — it is
+  BUG-005: `boot.s` computes `adr x2, _start`, then clobbers `x2` with
+  `adr x2, vector_table` before calling `kmain`, so C receives the vector-table
+  address. `boot.s` does not in fact pass `&_start`.
+- The disproof of the corruption claim never depended on that number, so nothing
+  about NR-001's verdict changes. But the observation was misread, and BUG-005
+  is the reason.
 
 ---
 
