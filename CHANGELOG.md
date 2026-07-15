@@ -9,6 +9,29 @@ Known unfixed bugs and design limitations live in [KNOWN_BUGS.md](KNOWN_BUGS.md)
 
 ## [Unreleased]
 
+### Removed — custom bare-metal guest OS (2026-07-15)
+- The hand-written guest OS and its flat-binary boot mode are gone; the
+  hypervisor now boots Linux only. Deleted: `kernel.c`, `boot.s`, `linker.ld`,
+  `extract_bin.py`, and the `client_ckernel.bin` build product.
+- `hv_daemon.c` lost the flat-mode exit loop (`vcpu_thread`, the `hvc #1..#99`
+  scheme, the polled `0x100000000` UART) and `timer_irq_thread`; the Linux
+  path (`linux_vcpu_thread`, GICv3/PSCI/PL011/vtimer) is unchanged.
+- **Wire protocol shrank from 800 to 784 bytes** (dropped `arg0`/`arg1`/
+  `boot_mode`; `payload_path` renamed `kernel_path`). As before, rebuild
+  client and daemon together.
+- `hv_client` usage is now `hv_client <Image> [initrd|-] [cores] [ram_mb]
+  [cmdline...]` — the `--linux` flag and the flat-payload form are gone.
+- `run.sh` boots Linux directly (the interactive/multi-VM menu modes were
+  flat-mode only).
+- Tests: the legacy-kernel and flat-concurrency phases were removed and the
+  remaining phases renumbered; the oversized-payload crash probe (BUG-001)
+  went with the flat loader, while the giant-RAM probe (BUG-002) now drives
+  the Linux path.
+- KNOWN_BUGS: BUG-001 and BUG-005…BUG-008 plus the flat-mode notes are marked
+  **Retired** — recorded history, removed rather than fixed. BUG-002 (NULL
+  `memset` on failed `posix_memalign`) and BUG-004 (dashboard slot leak)
+  remain reachable and remain open.
+
 ### Added — real Linux guest support (2026-07-07)
 - Boot a stock, unmodified arm64 Linux `Image` + initramfs to an interactive
   shell, with SMP up to 8 vCPUs.
