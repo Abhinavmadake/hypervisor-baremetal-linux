@@ -2,8 +2,9 @@
 
 All notable changes to this project are recorded here. Format follows
 [Keep a Changelog](https://keepachangelog.com/); this project has no version
-tags yet, so work is grouped as **Unreleased** (in the working tree, not yet
-committed) followed by dated committed history.
+tags yet, so everything since the `fix-payload-extraction` branch is grouped as
+**Unreleased** — committed, but not cut as a release — followed by dated
+history. Entries are newest-first within that group.
 
 Known unfixed bugs and design limitations live in [KNOWN_BUGS.md](KNOWN_BUGS.md).
 
@@ -27,6 +28,11 @@ Known unfixed bugs and design limitations live in [KNOWN_BUGS.md](KNOWN_BUGS.md)
   remaining phases renumbered; the oversized-payload crash probe (BUG-001)
   went with the flat loader, while the giant-RAM probe (BUG-002) now drives
   the Linux path.
+- Suite after the removal: **22 integration checks passed, 0 failed, 1 crash**
+  — the BUG-002 probe (`EXC_BAD_ACCESS` at `0x0`, `__bzero` ← `main`), which
+  the harness reports and does not fix. Plus 79 unit checks, 0 failed.
+  Re-run 2026-08-10 on the same tree: unchanged, both real Linux boots
+  (1-core poweroff, 2-core PSCI `CPU_ON`) still pass.
 - KNOWN_BUGS: BUG-001 and BUG-005…BUG-008 plus the flat-mode notes are marked
   **Retired** — recorded history, removed rather than fixed. BUG-002 (NULL
   `memset` on failed `posix_memalign`) and BUG-004 (dashboard slot leak)
@@ -59,9 +65,10 @@ Known unfixed bugs and design limitations live in [KNOWN_BUGS.md](KNOWN_BUGS.md)
 - `tests/` suite: `run_tests.sh` (build + daemon lifecycle + crash detection),
   `unit_tests.c` (79 pure-logic checks for the FDT writer, Image loader, and
   PL011 model — no Hypervisor.framework needed), `raw_proto.py` (sends
-  malformed 800-byte wire requests the real client can't express).
-- Latest run: 34 integration checks passed, 0 failed, 2 daemon crashes found
-  (see KNOWN_BUGS.md).
+  malformed wire requests the real client can't express — 800 bytes then,
+  784 now).
+- Run at the time: 34 integration checks passed, 0 failed, 2 daemon crashes
+  found (see KNOWN_BUGS.md). For the current figures see *Removed* above.
 - Note: bringing the harness up surfaced three bugs in the *test code itself*
   (a shared static path buffer, a partial-request socket that never read the
   reply, and a too-short bad-magic fixture); all fixed in `tests/`. No project
@@ -70,7 +77,8 @@ Known unfixed bugs and design limitations live in [KNOWN_BUGS.md](KNOWN_BUGS.md)
 ### Changed
 - **Wire protocol grew to a fixed 800 bytes** (paths + cmdline + args +
   cores/mode), guarded by `_Static_assert`. `hv_client` and `hv_daemon` must be
-  rebuilt together — a mismatched pair cannot communicate.
+  rebuilt together — a mismatched pair cannot communicate. (Superseded by the
+  784-byte layout when the flat boot mode was removed — see *Removed* above.)
 - Every vCPU (including legacy flat-binary guests) is now assigned a unique
   MPIDR affinity, required by the shared GIC.
 - `Makefile` builds `linux_guest.c` + `fdt.c` into the daemon.
