@@ -8,27 +8,20 @@
 #include <termios.h>
 #include <signal.h>
 
-// Wire protocol shared with hv_daemon.c: exactly 800 bytes, no padding.
-#define BOOT_MODE_FLAT  0
-#define BOOT_MODE_LINUX 1
-
+// Wire protocol shared with hv_daemon.c: exactly 784 bytes, no padding.
 typedef struct {
-    char payload_path[256];
+    char kernel_path[256];
     char initrd_path[256];
     char cmdline[256];
-    uint64_t arg0;
-    uint64_t arg1;
     uint64_t ram_mb;
-    uint32_t num_cores;
-    uint32_t boot_mode;
+    uint64_t num_cores;
 } wire_req_t;
-_Static_assert(sizeof(wire_req_t) == 800, "wire protocol size drifted");
+_Static_assert(sizeof(wire_req_t) == 784, "wire protocol size drifted");
 
-#define DEFAULT_LINUX_CMDLINE "console=ttyAMA0 earlycon"
+#define DEFAULT_CMDLINE "console=ttyAMA0 earlycon"
 
 int sock_fd;
 struct termios oldt;
-int linux_mode = 0;
 
 void restore_term(int sig) {
     tcsetattr(STDIN_FILENO, TCSANOW, &oldt);
@@ -40,7 +33,7 @@ void restore_term(int sig) {
 void* read_stdin(void* arg) {
     char c;
     while (read(STDIN_FILENO, &c, 1) > 0) {
-        if (linux_mode && c == 0x1d) {   // Ctrl-]: detach console, stop the VM
+        if (c == 0x1d) {                 // Ctrl-]: detach console, stop the VM
             restore_term(0);
         }
         write(sock_fd, &c, 1);
@@ -50,11 +43,10 @@ void* read_stdin(void* arg) {
 
 static void usage(const char *argv0) {
     printf("Usage:\n");
-    printf("  %s <payload.bin> [arg1] [arg2] [num_cores] [ram_mb]\n", argv0);
-    printf("  %s --linux <Image> [initrd|-] [num_cores] [ram_mb] [cmdline...]\n", argv0);
-    printf("\nLinux mode defaults: 1 core, 512 MB RAM, cmdline \"%s\".\n", DEFAULT_LINUX_CMDLINE);
+    printf("  %s <Image> [initrd|-] [num_cores] [ram_mb] [cmdline...]\n", argv0);
+    printf("\nDefaults: 1 core, 512 MB RAM, cmdline \"%s\".\n", DEFAULT_CMDLINE);
     printf("Extra args after ram_mb replace the kernel command line.\n");
-    printf("Inside a Linux console, press Ctrl-] to detach and shut the VM down.\n");
+    printf("Inside the console, press Ctrl-] to detach and shut the VM down.\n");
 }
 
 static int resolve_into(const char *path, char *dst, size_t cap) {
@@ -77,40 +69,21 @@ int main(int argc, char *argv[]) {
     wire_req_t req;
     memset(&req, 0, sizeof(req));
 
-    if (strcmp(argv[1], "--linux") == 0) {
-        if (argc < 3) {
-            usage(argv[0]);
-            return 1;
-        }
-        linux_mode = 1;
-        req.boot_mode = BOOT_MODE_LINUX;
-        if (resolve_into(argv[2], req.payload_path, sizeof(req.payload_path)) != 0) return 1;
+    if (resolve_into(argv[1], req.kernel_path, sizeof(req.kernel_path)) != 0) return 1;
 
-        if (argc > 3 && strcmp(argv[3], "-") != 0) {
-            if (resolve_into(argv[3], req.initrd_path, sizeof(req.initrd_path)) != 0) return 1;
-        }
-        req.num_cores = (argc > 4) ? (uint32_t)atoi(argv[4]) : 1;
-        req.ram_mb = (argc > 5) ? strtoull(argv[5], NULL, 0) : 512;
+    if (argc > 2 && strcmp(argv[2], "-") != 0) {
+        if (resolve_into(argv[2], req.initrd_path, sizeof(req.initrd_path)) != 0) return 1;
+    }
+    req.num_cores = (argc > 3) ? strtoull(argv[3], NULL, 0) : 1;
+    req.ram_mb = (argc > 4) ? strtoull(argv[4], NULL, 0) : 512;
 
-        if (argc > 6) {
-            for (int i = 6; i < argc; i++) {
-                if (i > 6) strlcat(req.cmdline, " ", sizeof(req.cmdline));
-                strlcat(req.cmdline, argv[i], sizeof(req.cmdline));
-            }
-        } else {
-            strlcpy(req.cmdline, DEFAULT_LINUX_CMDLINE, sizeof(req.cmdline));
+    if (argc > 5) {
+        for (int i = 5; i < argc; i++) {
+            if (i > 5) strlcat(req.cmdline, " ", sizeof(req.cmdline));
+            strlcat(req.cmdline, argv[i], sizeof(req.cmdline));
         }
     } else {
-        req.boot_mode = BOOT_MODE_FLAT;
-        if (resolve_into(argv[1], req.payload_path, sizeof(req.payload_path)) != 0) return 1;
-
-        if (argc > 2) req.arg0 = strtoull(argv[2], NULL, 0);
-        if (argc > 3) req.arg1 = strtoull(argv[3], NULL, 0);
-        if (argc > 4) req.num_cores = (uint32_t)atoi(argv[4]);
-        else req.num_cores = 1;
-
-        if (argc > 5) req.ram_mb = strtoull(argv[5], NULL, 0);
-        else req.ram_mb = 1;
+        strlcpy(req.cmdline, DEFAULT_CMDLINE, sizeof(req.cmdline));
     }
 
     sock_fd = socket(AF_UNIX, SOCK_STREAM, 0);
@@ -124,20 +97,18 @@ int main(int argc, char *argv[]) {
         return 1;
     }
 
-    // Transmit request to daemon: exactly the 800 wire bytes.
+    // Transmit request to daemon: exactly the 784 wire bytes.
     write(sock_fd, &req, sizeof(req));
 
     // --- ENABLE RAW TERMINAL MODE FOR TWO-WAY OS COMMUNICATION ---
     tcgetattr(STDIN_FILENO, &oldt);
     struct termios newt = oldt;
     newt.c_lflag &= ~(ICANON | ECHO); // Disable buffering and echoing
-    if (linux_mode) {
-        // Give the guest the whole terminal: Ctrl-C/Ctrl-Z/Ctrl-S go to
-        // Linux; Ctrl-] is the local escape hatch.
-        newt.c_lflag &= ~(ISIG | IEXTEN);
-        newt.c_iflag &= ~(IXON | IXOFF);
-        printf("[Client] Console attached. Escape with Ctrl-].\n");
-    }
+    // Give the guest the whole terminal: Ctrl-C/Ctrl-Z/Ctrl-S go to
+    // Linux; Ctrl-] is the local escape hatch.
+    newt.c_lflag &= ~(ISIG | IEXTEN);
+    newt.c_iflag &= ~(IXON | IXOFF);
+    printf("[Client] Console attached. Escape with Ctrl-].\n");
     tcsetattr(STDIN_FILENO, TCSANOW, &newt);
     signal(SIGINT, restore_term);
 

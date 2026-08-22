@@ -4,11 +4,10 @@
 #
 # The real hv_client sanitises its arguments (realpath, clamps, defaults),
 # so it cannot express the malformed / hostile requests we want to test the
-# daemon against. This tool speaks the 800-byte wire protocol directly and
+# daemon against. This tool speaks the 784-byte wire protocol directly and
 # prints whatever the daemon sends back, so the harness can assert on the
 # daemon's validation and probe for crashes.
 #
-#   raw_proto.py flat   <path> <arg0> <arg1> <cores> <ram_mb>
 #   raw_proto.py linux  <image> <initrd|-> <cores> <ram_mb> [cmdline...]
 #   raw_proto.py raw    <nbytes> [fillbyte]      # send N bytes, then close
 #
@@ -17,28 +16,25 @@
 import socket, struct, sys, time
 
 SOCK_PATH = "/tmp/hv_daemon.sock"
-WIRE_FMT  = "<256s256s256sQQQII"          # matches wire_req_t, exactly 800 bytes
-assert struct.calcsize(WIRE_FMT) == 800, "wire format drifted from 800 bytes"
-
-BOOT_FLAT, BOOT_LINUX = 0, 1
+WIRE_FMT  = "<256s256s256sQQ"              # matches wire_req_t, exactly 784 bytes
+assert struct.calcsize(WIRE_FMT) == 784, "wire format drifted from 784 bytes"
 
 
-def build(payload=b"", initrd=b"", cmdline=b"", arg0=0, arg1=0,
-          ram_mb=1, cores=1, mode=BOOT_FLAT):
+def build(kernel=b"", initrd=b"", cmdline=b"", ram_mb=512, cores=1):
     def enc(x):
         return x.encode() if isinstance(x, str) else x
-    return struct.pack(WIRE_FMT, enc(payload)[:255], enc(initrd)[:255],
-                       enc(cmdline)[:255], arg0, arg1, ram_mb, cores, mode)
+    return struct.pack(WIRE_FMT, enc(kernel)[:255], enc(initrd)[:255],
+                       enc(cmdline)[:255], ram_mb, cores)
 
 
 def send(data, read_secs=1.5, half_close=False):
     """Send raw bytes, read the reply for read_secs, return it as text.
 
     half_close is only for the partial-handshake ('raw') case: it signals EOF
-    so the daemon stops waiting for the rest of an 800-byte request and replies.
-    Full boot requests must NOT half-close — in Linux mode the daemon's console
-    reader treats a write-EOF as a client hangup and tears the VM down before
-    the Image loader can report a content error.
+    so the daemon stops waiting for the rest of a 784-byte request and replies.
+    Full boot requests must NOT half-close — the daemon's console reader
+    treats a write-EOF as a client hangup and tears the VM down before the
+    Image loader can report a content error.
     """
     s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     try:
@@ -76,17 +72,6 @@ def main(argv):
         return 2
     cmd = argv[1]
 
-    if cmd == "flat":
-        # flat <path> <arg0> <arg1> <cores> <ram_mb>
-        path = argv[2] if len(argv) > 2 else ""
-        arg0 = int(argv[3], 0) if len(argv) > 3 else 0
-        arg1 = int(argv[4], 0) if len(argv) > 4 else 0
-        cores = int(argv[5], 0) if len(argv) > 5 else 1
-        ram  = int(argv[6], 0) if len(argv) > 6 else 1
-        return send(build(payload=path, arg0=arg0, arg1=arg1,
-                          ram_mb=ram, cores=cores & 0xffffffff,
-                          mode=BOOT_FLAT))
-
     if cmd == "linux":
         # linux <image> <initrd|-> <cores> <ram_mb> [cmdline...]
         image  = argv[2] if len(argv) > 2 else ""
@@ -95,9 +80,8 @@ def main(argv):
         cores  = int(argv[4], 0) if len(argv) > 4 else 1
         ram    = int(argv[5], 0) if len(argv) > 5 else 512
         cmd_ln = " ".join(argv[6:]) if len(argv) > 6 else "console=ttyAMA0 earlycon"
-        return send(build(payload=image, initrd=initrd, cmdline=cmd_ln,
-                          ram_mb=ram, cores=cores & 0xffffffff,
-                          mode=BOOT_LINUX))
+        return send(build(kernel=image, initrd=initrd, cmdline=cmd_ln,
+                          ram_mb=ram, cores=cores))
 
     if cmd == "raw":
         # raw <nbytes> [fillbyte]: send arbitrary bytes then close.

@@ -6,11 +6,21 @@ that were investigated and disproven. Fixes land in
 
 - **Severity**: High (memory-safety / crash reachable normally) · Medium
   (crash needs unusual input) · Low (cosmetic / by-design).
-- **Status**: Open (unfixed) · By-design · Not-a-bug.
+- **Status**: Open (unfixed) · By-design · Not-a-bug · Retired (the component
+  containing the bug was removed; kept for the record).
+
+> **2026-07-15 — custom guest OS removed.** The bare-metal guest kernel
+> (`kernel.c`, `boot.s`, `linker.ld`, `extract_bin.py`) and the daemon's
+> flat-binary boot mode were removed; the hypervisor now boots Linux only.
+> Entries that lived entirely in that code — BUG-001, BUG-005 through BUG-008,
+> and the flat-mode notes — are marked **Retired** below. They document real
+> defects that existed while the component did; nothing about them was fixed,
+> the code simply no longer ships.
 
 Each entry: where it lives, how to reproduce, what actually happens, and — for
-open bugs — a fix direction. Nothing here is patched; this file is a record, not
-a to-do list.
+open bugs — a fix direction. Fixes move to [CHANGELOG.md](CHANGELOG.md) and the
+entry here shrinks to a pointer. Otherwise this file is a record, not a to-do
+list.
 
 - BUG-001 and BUG-002 were found by the test harness (`tests/run_tests.sh`
   phase 7), which reports and does not fix.
@@ -28,7 +38,7 @@ sets out to demonstrate, so they're recorded rather than chased.
 ## Open bugs
 
 ### BUG-001 — Oversized flat payload overflows guest RAM buffer
-- **Severity:** High · **Status:** Open
+- **Severity:** High · **Status:** Retired 2026-07-15 (flat boot mode removed)
 - **Where:** `hv_daemon.c`, `main()`, legacy loader
   `fread(req->host_mem, 1, fsize, f)` (~line 1157). `host_mem` is allocated to
   `ram_mb` megabytes, but the whole file (`fsize`) is read in with no bound.
@@ -46,7 +56,7 @@ sets out to demonstrate, so they're recorded rather than chased.
 - **Where:** `hv_daemon.c`, `main()`: `posix_memalign(&req->host_mem, …)`
   return value is ignored (~line 1123), then `memset(req->host_mem, 0, …)`
   (~line 1124).
-- **Repro:** `./hv_client client_ckernel.bin 0 0 1 200000000` (~190 TB).
+- **Repro:** `./hv_client linux/Image linux/initramfs 1 200000000` (~190 TB).
 - **What happens:** the allocation fails, `host_mem` stays NULL, and the
   `memset` dereferences it → `SIGSEGV` in `__bzero ← main`,
   `KERN_INVALID_ADDRESS at 0x0`.
@@ -57,23 +67,12 @@ sets out to demonstrate, so they're recorded rather than chased.
   allocation for a giant request. The subsequent `hv_vm_map` then exposes a
   guest RAM window far larger than the backing buffer. Check the multiply too.
 
-### BUG-003 — `req->cores[]` can be read after the entry is freed
-- **Severity:** Medium (memory-safety, but needs a race window) · **Status:** Open
-- **Where:** `hv_daemon.c`, `linux_vcpu_thread()`. `free(varg)` (~line 729) does
-  not clear `req->cores[core_id]`, and is not done under `req->vm_mu`.
-- **Repro:** boot a Linux guest and get one vCPU to exit early — a fatal guest
-  exception, or `SYSTEM_OFF` arriving on one core — while `linux_rx_thread` is
-  inside its 100 ms watchdog tick. Racy, so not reliably reproducible.
-- **What happens:** `stop_vm()` (~line 291), the RX-arrival kick (~line 419),
-  the vtimer watchdog (~line 432) and `psci_cpu_on()` (~line 308) each walk
-  `req->cores[i]` under `vm_mu` and read `->vcpu`, `->parked` or
-  `->vtimer_masked`. After the free, those reads are of freed memory, and
-  `hv_vcpus_exit(&req->cores[i]->vcpu, 1)` would pass a stale vCPU handle to
-  Hypervisor.framework. Of everything in this file this is the one most likely
-  to bite in practice, since normal shutdown races normal console input.
-- **Fix direction:** take `req->vm_mu`, set `req->cores[core_id] = NULL`, drop
-  the lock, then `free(varg)`. All four readers already null-check, so nothing
-  else has to change.
+### BUG-003 — `req->cores[]` read after the entry is freed
+- **Status:** **Fixed** 2026-07-08. See the CHANGELOG. Reproduced under ASan as
+  a `heap-use-after-free` in the redistributor-contiguity loop; the fix
+  unpublishes a vCPU under `vm_mu` before destroying it, and has core 0 snapshot
+  the topology instead of walking `req->cores[]` unlocked. Kept here as a
+  numbering placeholder so BUG-004…008 don't shift.
 
 ### BUG-004 — Dashboard slots are claimed but never released
 - **Severity:** Low · **Status:** Open
@@ -91,7 +90,7 @@ sets out to demonstrate, so they're recorded rather than chased.
   the existing `update_status(slot, "Terminated")`.
 
 ### BUG-005 — `kmain()` receives `phys_base + 0x1000`
-- **Severity:** Low (cosmetic; nothing downstream breaks) · **Status:** Open
+- **Severity:** Low (cosmetic; nothing downstream breaks) · **Status:** Retired 2026-07-15 (`boot.s` removed)
 - **Where:** `boot.s`. Line 11 computes `adr x2, _start`; line 19 overwrites
   `x2` with `adr x2, vector_table` before `bl _kmain` on line 22. The daemon
   passes `x0=core_id`, `x1=arg0`, `x2=arg1`, `x3=ram_size` and not the base, so
@@ -116,7 +115,7 @@ sets out to demonstrate, so they're recorded rather than chased.
 - Related: this is the 4 KB the amended NR-001 below discusses.
 
 ### BUG-006 — The guest kernel depends on being built at `-O0`
-- **Severity:** Low (build configuration) · **Status:** Open
+- **Severity:** Low (build configuration) · **Status:** Retired 2026-07-15 (`kernel.c` removed)
 - **Where:** `kernel.c` + `Makefile:17`, which passes no `-O` flag.
 - **Repro:** add `-O2` to the `kernel.o` compile line and `make`.
 - **What happens:** two independent things, both currently masked by `-O0`.
@@ -136,7 +135,7 @@ sets out to demonstrate, so they're recorded rather than chased.
   perfectly reasonable choice for a kernel this size.
 
 ### BUG-007 — Flat-guest SMP is unimplemented, not just unsynchronized
-- **Severity:** Low (the feature isn't finished) · **Status:** Open
+- **Severity:** Low (the feature isn't finished) · **Status:** Retired 2026-07-15 (flat boot mode removed)
 - **Where:** `kernel.c`, `kmain()`. The daemon will create up to `MAX_CORES` (8)
   vCPUs for a flat guest and passes `core_id` in `x0`, but `kmain` ignores
   `core_id` entirely.
@@ -155,7 +154,7 @@ sets out to demonstrate, so they're recorded rather than chased.
   guests are uniprocessor.
 
 ### BUG-008 — CLI `arg1`/`arg2` never reach the guest
-- **Severity:** Low · **Status:** Open
+- **Severity:** Low · **Status:** Retired 2026-07-15 (the CLI arguments were removed with the flat boot mode)
 - **Where:** `hv_daemon.c:807-808` writes them to `x1` and `x2`, while
   `README.md` documents them as landing in `x0` and `x1`. Moot either way:
   `boot.s:10` (`mov x1, x3`) overwrites `arg0` and `boot.s:11`
@@ -172,6 +171,11 @@ sets out to demonstrate, so they're recorded rather than chased.
 None of these fire today. Each is a case where the code would be wrong if
 something else changed, and the something else hasn't. Written down so the next
 person doesn't have to rediscover them, not because they need attention.
+
+*(2026-07-15: the notes that lived in `kernel.c`, `boot.s`, `extract_bin.py`,
+`linker.ld`, or the daemon's flat-mode exit loop are retired with those files —
+that's every entry below except the `fdt_prop_cells`, `uart_spi`,
+`SYSTEM_RESET`, and `busy_time_ns` ones, which are still in the code.)*
 
 - **Flat-mode `WFI` would spin forever.** `hv_daemon.c:913` handles `ec == 0x01`
   as a no-op and never calls `advance_pc`, so a flat guest executing a real
@@ -229,11 +233,11 @@ person doesn't have to rediscover them, not because they need attention.
   verifies this and, if they aren't, refuses to boot with "Non-contiguous GIC
   redistributors" (a graceful rejection, not a crash). Practically: boot each
   Linux VM on a freshly started daemon, and run only one Linux VM at a time (it
-  owns the GIC distributor). Flat-binary VMs can run alongside it.
+  owns the GIC distributor).
 
 ### LIM-002 — Client/daemon wire protocol is lockstep
 - **Severity:** Low · **Status:** By-design
-- The 800-byte wire protocol has no version field. A mismatched `hv_client` /
+- The 784-byte wire protocol has no version field. A mismatched `hv_client` /
   `hv_daemon` pair cannot communicate; the daemon replies with a hint and
   closes the connection. Rebuild both with `make`.
 

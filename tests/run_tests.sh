@@ -6,7 +6,6 @@
 #   - runs pure-logic unit tests (fdt / Image loader / PL011)
 #   - exercises the client argument parser
 #   - fuzzes the daemon's wire-protocol validation with malformed requests
-#   - boots the legacy flat kernel (shell, preemption, core-count clamp)
 #   - boots real Linux (single core + SMP via PSCI) if the GIC is available
 #   - runs robustness probes that are *expected* to stress latent bugs
 #
@@ -149,9 +148,6 @@ pipe_client() {
 }
 
 # stdin generators (timed keystrokes into the guest console)
-gen_legacy_basic(){ sleep 2; printf 'help\n'; sleep 1; printf 'meminfo\n'; sleep 1; printf 'malloc\n'; sleep 1; printf 'halt\n'; sleep 2; }
-gen_legacy_runA(){  sleep 2; printf 'run A\n'; sleep 3; printf 'halt\n'; sleep 2; }
-gen_legacy_halt(){  sleep 2; printf 'halt\n'; sleep 2; }
 gen_linux(){        sleep 12; printf '\n'; sleep 1; printf 'uname -a\n'; sleep 3; printf 'poweroff -f\n'; sleep 2; printf 'poweroff -f\n'; sleep 4; }
 gen_linux_smp(){    sleep 12; printf '\n'; sleep 1; printf 'nproc\n'; sleep 2; printf 'poweroff -f\n'; sleep 2; printf 'poweroff -f\n'; sleep 4; }
 
@@ -165,13 +161,13 @@ printf 'root: %s\nwork: %s\n' "$ROOT" "$WORK"
 # ---------------------------------------------------------------------------
 hdr "Phase 0 — build"
 if make -s >"$WORK/build.log" 2>&1; then
-    ok "make (daemon + client + guest kernel + sign)"
+    ok "make (daemon + client + sign)"
 else
     bad "make failed — cannot test binaries" "see $WORK/build.log"
     tail -20 "$WORK/build.log" | sed 's/^/        | /'
     echo; printf 'Aborting: build is required.\n'; exit 1
 fi
-for b in hv_daemon hv_client client_ckernel.bin; do
+for b in hv_daemon hv_client; do
     [ -f "$ROOT/$b" ] && ok "artifact present: $b" || bad "missing artifact: $b"
 done
 
@@ -195,12 +191,11 @@ fi
 # ---------------------------------------------------------------------------
 hdr "Phase 2 — client argument handling (no daemon)"
 "$ROOT/hv_client" >"$WORK/c1.log" 2>&1; expect "no args -> usage" "Usage:" "$WORK/c1.log"
-"$ROOT/hv_client" --linux >"$WORK/c2.log" 2>&1; expect "--linux with no image -> usage" "Usage:" "$WORK/c2.log"
-"$ROOT/hv_client" /nope/nope.bin >"$WORK/c3.log" 2>&1; expect "nonexistent payload -> invalid path" "Invalid path" "$WORK/c3.log"
-"$ROOT/hv_client" --linux /nope/vmlinuz >"$WORK/c4.log" 2>&1; expect "--linux nonexistent image -> invalid path" "Invalid path" "$WORK/c4.log"
+"$ROOT/hv_client" /nope/vmlinuz >"$WORK/c2.log" 2>&1; expect "nonexistent image -> invalid path" "Invalid path" "$WORK/c2.log"
+"$ROOT/hv_client" "$ROOT/Makefile" /nope/initrd >"$WORK/c3.log" 2>&1; expect "nonexistent initrd -> invalid path" "Invalid path" "$WORK/c3.log"
 # client with no daemon running -> connect failure
 pkill -x hv_daemon 2>/dev/null; sleep 0.3; rm -f "$SOCK"
-"$ROOT/hv_client" "$ROOT/client_ckernel.bin" >"$WORK/c5.log" 2>&1; expect "no daemon -> connect failure" "Is it running" "$WORK/c5.log"
+"$ROOT/hv_client" "$ROOT/Makefile" >"$WORK/c4.log" 2>&1; expect "no daemon -> connect failure" "Is it running" "$WORK/c4.log"
 
 # ---------------------------------------------------------------------------
 hdr "Phase 3 — wire-protocol validation & robustness (malformed requests)"
@@ -209,14 +204,14 @@ start_daemon
                      || note "GIC not available on this host — Linux boot tests will be skipped"
 
 python3 "$TESTS/raw_proto.py" raw 100 >"$WORK/p_trunc.log" 2>&1
-expect "truncated request (<800B) rejected" "Bad request" "$WORK/p_trunc.log"
+expect "truncated request (<784B) rejected" "Bad request" "$WORK/p_trunc.log"
 assert_alive "truncated request"
 
 python3 "$TESTS/raw_proto.py" raw 0 >"$WORK/p_empty.log" 2>&1
 assert_alive "empty connect (0 bytes)" && ok "empty connect handled without wedging accept loop"
 
 python3 "$TESTS/raw_proto.py" raw 900 0 >"$WORK/p_over.log" 2>&1
-expect "oversized flat req, empty path -> open failure" "Failed to open payload" "$WORK/p_over.log"
+expect "oversized all-zero request rejected (ram floor)" "at least 192 MB" "$WORK/p_over.log"
 assert_alive "oversized request, empty payload"
 
 python3 "$TESTS/raw_proto.py" linux "$ROOT/linux/Image" - 1 64 >"$WORK/p_ram.log" 2>&1
@@ -243,31 +238,7 @@ expect "gzip kernel rejected with guidance" "gzip-compressed" "$WORK/p_gz.log"
 assert_alive "Linux gzip kernel"
 
 # ---------------------------------------------------------------------------
-hdr "Phase 4 — legacy flat kernel (shell, preemption, core-count clamp)"
-new_daemon
-pipe_client 15 gen_legacy_basic "$WORK/l_basic.log" "$ROOT/client_ckernel.bin" 0 0 1 128
-expect "legacy boots (1 vcpu banner)"      "Booting up with 1 VCPUs" "$WORK/l_basic.log"
-expect "legacy 'help' lists commands"      "Available commands"      "$WORK/l_basic.log"
-expect "legacy 'meminfo' prints layout"    "System Memory (Physical)" "$WORK/l_basic.log"
-expect "legacy 'malloc' allocates"         "Allocated 1024 bytes"     "$WORK/l_basic.log"
-expect "legacy 'halt' shuts down"          "System halted. Goodbye!"  "$WORK/l_basic.log"
-assert_alive "legacy basic shell"
-
-pipe_client 15 gen_legacy_runA "$WORK/l_runa.log" "$ROOT/client_ckernel.bin" 0 0 1 128
-expect "legacy 'run A' starts task"        "Started Task A" "$WORK/l_runa.log"
-expect "legacy Task A runs (preemption)"   "Task A running" "$WORK/l_runa.log"
-assert_alive "legacy run A"
-
-pipe_client 12 gen_legacy_halt "$WORK/l_clamp.log" "$ROOT/client_ckernel.bin" 0 0 99 64
-expect "core count >MAX clamped to 1"      "Booting up with 1 VCPUs" "$WORK/l_clamp.log"
-assert_alive "legacy core clamp (99->1)"
-
-pipe_client 15 gen_legacy_halt "$WORK/l_smp.log" "$ROOT/client_ckernel.bin" 0 0 4 128
-expect "legacy 4-core banner"              "Booting up with 4 VCPUs" "$WORK/l_smp.log"
-assert_alive "legacy 4 cores"
-
-# ---------------------------------------------------------------------------
-hdr "Phase 5 — real Linux boot (fresh daemon per boot for a clean GICR layout)"
+hdr "Phase 4 — real Linux boot (fresh daemon per boot for a clean GICR layout)"
 if [ "${SKIP_LINUX:-0}" = 1 ]; then
     skip "Linux boot tests (SKIP_LINUX=1)"
 elif [ ! -f "$ROOT/linux/Image" ] || [ ! -f "$ROOT/linux/initramfs" ]; then
@@ -277,7 +248,7 @@ else
     if [ "$GIC_READY" != 1 ]; then
         skip "Linux boot tests" "in-kernel GICv3 unavailable (needs macOS 15+)"
     else
-        pipe_client 45 gen_linux "$WORK/lx1.log" --linux "$ROOT/linux/Image" "$ROOT/linux/initramfs" 1 512
+        pipe_client 45 gen_linux "$WORK/lx1.log" "$ROOT/linux/Image" "$ROOT/linux/initramfs" 1 512
         expect "daemon announces Linux boot"        "Linux boot:"          "$WORK/lx1.log"
         expect "kernel reaches our machine model"   "macos-hv-virt"        "$WORK/lx1.log"
         if has "Guest powered off" "$WORK/lx1.log" || has "torn down" "$WORK/lx1.log"; then
@@ -289,7 +260,7 @@ else
         assert_alive "Linux 1-core boot"
 
         new_daemon
-        pipe_client 45 gen_linux_smp "$WORK/lx2.log" --linux "$ROOT/linux/Image" "$ROOT/linux/initramfs" 2 512
+        pipe_client 45 gen_linux_smp "$WORK/lx2.log" "$ROOT/linux/Image" "$ROOT/linux/initramfs" 2 512
         expect "SMP: daemon announces 2 vcpus"      "Linux boot: 2 vcpu"   "$WORK/lx2.log"
         if has "Booted secondary processor" "$WORK/lx2.log"; then
             ok "SMP: secondary CPU booted via PSCI CPU_ON"
@@ -302,57 +273,20 @@ else
 fi
 
 # ---------------------------------------------------------------------------
-hdr "Phase 6 — concurrency (two flat VMs on one daemon)"
-new_daemon
-gen_legacy_halt | ./hv_client "$ROOT/client_ckernel.bin" 0 0 1 64 >"$WORK/co_a.log" 2>&1 &
-capa=$!
-sleep 0.5
-gen_legacy_halt | ./hv_client "$ROOT/client_ckernel.bin" 0 0 1 64 >"$WORK/co_b.log" 2>&1 &
-capb=$!
-wait "$capa" 2>/dev/null; wait "$capb" 2>/dev/null
-pkill -x hv_client 2>/dev/null
-if has "Booting up" "$WORK/co_a.log" && has "Booting up" "$WORK/co_b.log"; then
-    ok "two flat VMs booted concurrently on one daemon"
-else
-    bad "concurrent flat VMs did not both boot"
-    note "A: $(strip_ansi <"$WORK/co_a.log" | tr -d '\r' | grep -m1 Booting)"
-    note "B: $(strip_ansi <"$WORK/co_b.log" | tr -d '\r' | grep -m1 Booting)"
-fi
-assert_alive "concurrent flat VMs"
-
-# ---------------------------------------------------------------------------
-hdr "Phase 7 — robustness probes (may expose latent daemon bugs)"
+hdr "Phase 5 — robustness probes (may expose latent daemon bugs)"
 if [ "${SKIP_ROBUSTNESS:-0}" = 1 ]; then
     skip "robustness probes (SKIP_ROBUSTNESS=1)"
 else
     note "These deliberately feed hostile input. A daemon crash here is a"
     note "REPORTED FINDING, not a harness error — the source is left untouched."
 
-    # Probe A: flat payload far larger than the guest RAM window. The legacy
-    # loader freads the whole file into a RAM-sized heap buffer with no bound.
-    dd if=/dev/zero of="$WORK/big.bin" bs=1048576 count=8 2>/dev/null
+    # Probe: absurd RAM request. posix_memalign fails, host_mem stays NULL,
+    # and the daemon memsets NULL before checking the result. The kernel path
+    # only needs to pass the access() check — the crash happens before loading.
+    head -c 128 /dev/zero > "$WORK/kern.stub"
     cr_baseline
     new_daemon
-    python3 "$TESTS/raw_proto.py" flat "$WORK/big.bin" 0 0 1 1 >"$WORK/r_over.log" 2>&1
-    sleep 1.0
-    if daemon_alive; then
-        ok "probe: 8MB flat payload into 1MB VM — daemon survived this run"
-        note "root cause still present: the legacy loader freads the whole file into"
-        note "a RAM-sized host_mem with no bound (hv_daemon.c main)."
-    else
-        wait "$DAEMON_PID" 2>/dev/null; code=$?
-        crash "probe: 8MB flat payload into 1MB VM crashed the daemon" \
-              "root cause: unbounded fread overflows host_mem (hv_daemon.c legacy loader); exit $code"
-        collect_crash_report
-        DAEMON_PID=""
-    fi
-    stop_daemon
-
-    # Probe B: absurd RAM request. posix_memalign fails, host_mem stays NULL,
-    # and the daemon memsets NULL before checking the result.
-    cr_baseline
-    new_daemon
-    python3 "$TESTS/raw_proto.py" flat "$ROOT/client_ckernel.bin" 0 0 1 200000000 >"$WORK/r_ram.log" 2>&1
+    python3 "$TESTS/raw_proto.py" linux "$WORK/kern.stub" - 1 200000000 >"$WORK/r_ram.log" 2>&1
     sleep 1.0
     if daemon_alive; then
         ok "probe: ~190TB RAM request — daemon survived (alloc refused gracefully?)"

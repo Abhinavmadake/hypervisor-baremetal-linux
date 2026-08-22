@@ -1,6 +1,6 @@
 #!/bin/bash
 # Fetch a tiny Linux (Alpine's aarch64 "virt" kernel + BusyBox initramfs)
-# and unpack it into linux/ ready for:  ./hv_client --linux linux/Image linux/initramfs
+# and unpack it into linux/ ready for:  ./hv_client linux/Image linux/initramfs
 set -e
 
 ALPINE_VERSION="${ALPINE_VERSION:-latest-stable}"
@@ -54,4 +54,4 @@ echo "[get_linux] Ready:"
 ls -lh linux/Image linux/initramfs | awk '{print "   " $9 "  (" $5 ")"}'
 echo ""
 echo "Boot it with:"
-echo "   ./hv_client --linux linux/Image linux/initramfs"
+echo "   ./hv_client linux/Image linux/initramfs"
